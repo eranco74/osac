@@ -22,6 +22,7 @@ from tests.e2e.core.k8s_client import K8sClient
 from tests.e2e.core.runner import poll_until, run
 from tests.e2e.core.wait_kinds import WaitResourceKind
 from tests.e2e.mcp.client import MCPClient, MCPToolError
+from tests.e2e.mcp.helpers import discover_id
 from tests.e2e.networking.vmaas import stack
 
 pytestmark = [pytest.mark.mcp, pytest.mark.regression, pytest.mark.requires_vmaas]
@@ -39,19 +40,11 @@ _REQUIRED_TOOLS = {
 }
 
 
-def _discover_id(client: MCPClient, resource_type: str, *, by_id: str | None = None, by_name: str | None = None) -> str:
-    if (by_id is None) == (by_name is None):
-        raise ValueError("Discover exactly one resource by ID or name")
-    field = "id" if by_id is not None else "name"
-    value = by_id if by_id is not None else by_name
-    items = _resource_items(client, resource_type, field=field, value=value)
-    assert len(items) == 1, f"Expected one {resource_type} for {value}, found {len(items)}"
-    return items[0]["id"]
-
-
 def _resource_items(client: MCPClient, resource_type: str, *, field: str, value: str) -> list[dict[str, Any]]:
     result = client.call_tool(
-        "list_resources", {"resource_type": resource_type, "filter": f"this.{field} == {json.dumps(value)}"}
+        "list_resources",
+        {"resource_type": resource_type, "filter": f"this.{field} == {json.dumps(value)}"},
+        require_structured=True,
     )
     return result.get("items", [])
 
@@ -69,7 +62,7 @@ def _wait_for_vm_status(k8s: K8sClient, *, name: str, vm_namespace: str, expecte
         retries=60,
         delay=5,
         description=f"{name} VirtualMachine {expected}",
-        resource_kind=WaitResourceKind.VIRTUAL_MACHINE_INSTANCE,
+        resource_kind=WaitResourceKind.VIRTUAL_MACHINE,
         resource_id=name,
     )
 
@@ -224,7 +217,7 @@ def _matched_compute_instance_and_outcome(
         if (
             outcome["resource"]["version"] == public_instance["metadata"]["version"]
             and _timestamp_at_least(public_last_restarted_at, restart_requested_at)
-            and _timestamp_at_least(outcome_last_restarted_at, restart_requested_at)
+            and outcome_last_restarted_at == restart_requested_at
         ):
             return public_instance, outcome
         return None
@@ -282,13 +275,13 @@ def test_deployed_vm_lifecycle_and_write_safety(
         tool_names = {tool["name"] for tool in admin.list_tools()}
         assert tool_names >= _REQUIRED_TOOLS
 
-        catalog_item_id = _discover_id(admin, "compute_instance_catalog_item", by_id=mcp_catalog_item)
-        project_id = _discover_id(admin, "project", by_name=mcp_project["name"])
-        disk_image_id = _discover_id(admin, "disk_image", by_name=default_disk_image)
-        instance_type_id = _discover_id(admin, "instance_type", by_name=default_instance_type)
-        storage_tier_id = _discover_id(admin, "storage_tier", by_name=default_storage_tier)
-        subnet_id = _discover_id(admin, "subnet", by_id=mcp_networking["subnet_id"])
-        security_group_id = _discover_id(admin, "security_group", by_id=mcp_networking["security_group_id"])
+        catalog_item_id = discover_id(admin, "compute_instance_catalog_item", by_id=mcp_catalog_item)
+        project_id = discover_id(admin, "project", by_name=mcp_project["name"])
+        disk_image_id = discover_id(admin, "disk_image", by_name=default_disk_image)
+        instance_type_id = discover_id(admin, "instance_type", by_name=default_instance_type)
+        storage_tier_id = discover_id(admin, "storage_tier", by_name=default_storage_tier)
+        subnet_id = discover_id(admin, "subnet", by_id=mcp_networking["subnet_id"])
+        security_group_id = discover_id(admin, "security_group", by_id=mcp_networking["security_group_id"])
         create_arguments = {
             "catalog_item": catalog_item_id,
             "project_id": project_id,
@@ -365,10 +358,6 @@ def test_deployed_vm_lifecycle_and_write_safety(
             vm_namespace = k8s_hub_client.get_compute_instance_vm_namespace(name=compute_instance_name)
             provider_vm_namespace = vm_namespace
             guest_snapshot["vm_namespace"] = vm_namespace
-            original_vmi_timestamp = k8s_virt_client.get_vmi_creation_timestamp(
-                vmi_namespace=vm_namespace, compute_instance_name=compute_instance_name
-            )
-            assert original_vmi_timestamp != ""
             assert (
                 _provider_vm_count(
                     k8s_virt_client, vm_namespace=vm_namespace, compute_instance_name=compute_instance_name
@@ -430,10 +419,10 @@ def test_deployed_vm_lifecycle_and_write_safety(
                 k8s_virt_client, name=compute_instance_name, vm_namespace=vm_namespace, expected="Running"
             )
 
-            restart_vmi_timestamp = k8s_virt_client.get_vmi_creation_timestamp(
+            pre_restart_vmi_uid = k8s_virt_client.get_vmi_uid(
                 vmi_namespace=vm_namespace, compute_instance_name=compute_instance_name
             )
-            assert restart_vmi_timestamp != ""
+            assert pre_restart_vmi_uid != ""
             restarted = _call_with_current_version(
                 admin, grpc, "restart_compute_instance", {"id": instance_id}, instance_id
             )
@@ -443,7 +432,7 @@ def test_deployed_vm_lifecycle_and_write_safety(
                 k8s=k8s_virt_client,
                 vmi_namespace=vm_namespace,
                 compute_instance_name=compute_instance_name,
-                initial_timestamp=restart_vmi_timestamp,
+                initial_uid=pre_restart_vmi_uid,
             )
             _wait_for_vm_status(
                 k8s_virt_client, name=compute_instance_name, vm_namespace=vm_namespace, expected="Running"
@@ -469,7 +458,7 @@ def test_deployed_vm_lifecycle_and_write_safety(
                 assert outcome["lifecycle_state"] == "unknown"
                 assert outcome["conditions"] == []
                 assert outcome["timing"]["observed_at"] != ""
-                assert outcome["timing"]["last_restarted_at"] != ""
+                assert outcome["timing"]["last_restarted_at"] == restarted["restart_requested_at"]
                 facts = {fact["name"]: fact["value"] for fact in outcome["facts"]}
                 public_interfaces = public_instance.get("status", {}).get("interfaces", [])
                 public_internal_ip = next(
